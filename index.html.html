@@ -1592,7 +1592,7 @@
                             <label>PTIN</label>
                             <div style="display:flex; align-items:center; gap:6px;">
                                 <span style="font-weight:600; color:var(--text-muted); background:#f1f3f5; border:1px solid var(--border); border-radius:4px; padding:8px 10px;">P</span>
-                                <input type="text" id="p-ptin" placeholder="00098412" maxlength="8" style="width:25%; flex:none;" oninput="this.value=this.value.replace(/\D/g,'')">
+                                <input type="text" id="p-ptin" placeholder="00098412" inputmode="numeric" autocomplete="off" style="width:25%; flex:none;" oninput="ptinDigitsOnly(this)">
                             </div>
                         </div>
                     </div>
@@ -2272,8 +2272,8 @@
             </div>
 
             <div class="grid grid-3">
-                <div class="field"><label>PTIN</label><input type="text" id="m-ptin" placeholder=""></div>
-                <div class="field"><label>Confirm PTIN</label><input type="text" id="m-confirm-ptin" placeholder=""></div>
+                <div class="field"><label>PTIN</label><input type="text" id="m-ptin" placeholder="P00000000" oninput="ptinWithP(this)"></div>
+                <div class="field"><label>Confirm PTIN</label><input type="text" id="m-confirm-ptin" placeholder="P00000000" oninput="ptinWithP(this)"></div>
                 <div class="field"><label>CAF Number</label><input type="text" id="m-caf" placeholder="0300-12345R"></div>
             </div>
 
@@ -3193,11 +3193,25 @@ ${message}
         toggleStandaloneTaxExplanation();
     }
 
+    // PTIN = the letter P followed by exactly 8 digits. The Practitioner Tool shows the P as a fixed
+    // label, so the input holds only the 8 digits; a pasted "P12345678" has its P stripped first.
+    function ptinDigitsOnly(el) {
+        el.value = el.value.replace(/^\s*P/i, '').replace(/\D/g, '').slice(0, 8);
+    }
+    function ptinWithP(el) {
+        const d = el.value.replace(/^\s*P/i, '').replace(/\D/g, '').slice(0, 8);
+        el.value = d ? 'P' + d : '';
+    }
+
     // Confirm fields (EA #, PTIN, SSN) only need to be filled in if their primary field
     function saveStandalonePractitioner(e, silent) {
         if (e && e.preventDefault) e.preventDefault();
         const ea = practitioners[activeEaKey];
         if (!ea) return;
+        {
+            const pd = document.getElementById('p-ptin').value.replace(/\D/g, '');
+            if (!silent && pd && pd.length !== 8) { alert('Your PTIN must be 8 digits (not including the P). Please check it and try again.'); return; }
+        }
 
         ea.firstName = document.getElementById('p-first-name').value.trim();
         ea.lastName = document.getElementById('p-last-name').value.trim();
@@ -3207,7 +3221,7 @@ ${message}
         ea.eaNum = document.getElementById('p-ea-num').value.trim().replace(/-EA$/i, '');
         // The "P" is a fixed, non-editable part of the field now — the input only ever
         // holds the digits, so the stored value always gets "P" prepended here.
-        const ptinDigits = document.getElementById('p-ptin').value.trim().replace(/\D/g, '');
+        const ptinDigits = document.getElementById('p-ptin').value.trim().replace(/\D/g, '').slice(0, 8);
         ea.ptin = ptinDigits ? 'P' + ptinDigits : '';
         ea.caf = document.getElementById('p-caf').value.trim();
         ea.ssn = document.getElementById('p-ssn').value.trim();
