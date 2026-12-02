@@ -62,7 +62,7 @@ function buildEmailHtml({ firstName, remainingTotal, remainingEthics, currentYea
   return `
   <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #1a1a1a;">
     <p>Hi ${firstName || 'there'},</p>
-    <p>This is your monthly reminder from CycleCPE — as of today, our records show you still have
+    <p>This is your monthly reminder from CycleCPE — based on the information you have provided, it appears you still have
       <strong>${remainingTotal} CE hour(s)</strong> remaining to meet your continuing education requirement
       for <strong>${currentYear}</strong>, including <strong>${remainingEthics} Ethics hour(s)</strong>.</p>
     <p>Falling behind on your annual CPE minimum puts you at risk of noncompliance with IRS Enrolled Agent
@@ -77,7 +77,7 @@ function buildEmailHtml({ firstName, remainingTotal, remainingEthics, currentYea
       <tr><td style="padding:8px; border:1px solid #ddd; background:#f8fafc;"><strong>Ethics hours still needed</strong></td><td style="padding:8px; border:1px solid #ddd;">${remainingEthics} hours</td></tr>
       <tr><td style="padding:8px; border:1px solid #ddd; background:#f8fafc;"><strong>Form 8554 next filing window</strong></td><td style="padding:8px; border:1px solid #ddd;">${form8554Window}</td></tr>
     </table>
-    <p>You're receiving this because you have an active CycleCPE account with remaining CPE hours on file.
+    <p>You're receiving this because you entered your EA enrollment number in your CycleCPE profile. These figures are based only on the information you have provided and the courses recorded in your account.
       If you've already completed courses elsewhere, log in and add them to your CPE Ledger so this
       reminder reflects your real progress.</p>
     <p>Questions? Just reply to this email or reach us at info@cyclecpe.com.</p>
@@ -171,7 +171,7 @@ export default async function handler(req, res) {
   try {
     const { data: profiles, error: profilesError } = await supabase
       .from('practitioner_profiles')
-      .select('email, first_name, ssn, enrollment_date, unsubscribed');
+      .select('email, first_name, ssn, ea_num, enrollment_date, unsubscribed');
     if (profilesError) throw profilesError;
 
     const { data: allCredits, error: creditsError } = await supabase
@@ -199,6 +199,8 @@ export default async function handler(req, res) {
       const email = (profile.email || '').toLowerCase();
       if (!email) { skippedCount++; continue; }
       if (suppressedEmails.has(email)) { sendgridSuppressedCount++; continue; }
+      // Only remind practitioners who have entered an EA enrollment number in their profile.
+      if (!String(profile.ea_num || '').trim()) { skippedCount++; continue; }
 
       const { requiredTotal, requiredEthics } = getCurrentYearRequirement(profile.enrollment_date);
       const earned = creditsByEmail[email] || { total: 0, ethics: 0 };
