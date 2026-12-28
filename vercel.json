@@ -3,6 +3,10 @@
     {
       "path": "/api/monthly-cpe-reminder",
       "schedule": "0 16 15 * *"
+    },
+    {
+      "path": "/api/membership-renewal-notice",
+      "schedule": "0 15 8-30 11 *"
     }
   ]
 }
