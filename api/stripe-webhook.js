@@ -1,21 +1,14 @@
 import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
+import {
+  PLAN_TO_PRICE, PRICE_TO_PLAN, PLAN_LABELS, dollars, easternYear, renewalTimestamp, accessPlan, findMembership, sendEmail, alertAdmin, HOW_TO_CANCEL,
+} from './_membership.js';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
-
-const PRICE_TO_PLAN = {
-  'price_1UG2LzHLYDiifWD02VO6IRh5': 'ESSENTIALS',
-  'price_1UG2KVHLYDiifWD0WY1Pc06G': 'PLUS', // old $129 price (legacy subscribers)
-  'price_1UPkG8HLYDiifWD0pUkgcorp': 'PLUS', // new $99 price
-  'price_1UG2L4HLYDiifWD089k4TUxW': 'COMPLETE', // old $179 price (legacy subscribers)
-  'price_1UPkKXHLYDiifWD01rgtclTB': 'COMPLETE', // new $129 price (test mode)
-  'price_1UQ4iyHLYDiifWD0nUD0UD0b': 'PLUS', // LIVE $99 price
-  'price_1UQ4isHLYDiifWD0gECGf3UV': 'COMPLETE', // LIVE $129 price
-};
 
 export const config = { api: { bodyParser: false } };
 
@@ -29,7 +22,7 @@ function buffer(readable) {
 }
 
 async function setPlanForEmail(email, plan) {
-  if (!email || !plan) return;
+  if (!email || !plan) return false;
   const { error } = await supabase.from('practitioner_plans').upsert({
     email: email.toLowerCase(),
     plan,
@@ -37,6 +30,7 @@ async function setPlanForEmail(email, plan) {
   });
   if (error) console.error('Supabase plan upsert error:', error);
   else console.log(`Plan updated: ${email} -> ${plan}`);
+  return !error;
 }
 
 const PLAN_NAMES = { ESSENTIALS: 'EA Essentials ($79/year)', PLUS: 'EA Plus ($99/year)', COMPLETE: 'EA Complete ($129/year)' };
@@ -176,6 +170,57 @@ async function enforceSingleSubscriptionPerCustomer(customerId, newSubscriptionI
 const COURSE_HOURS = {"ethics": 1, "s-corp": 2, "estate-gift": 1, "biz-incentives": 1, "qrp": 1, "partnership-tax": 1, "like-kind-exchanges": 1, "digital-assets": 1, "simple-sep-design": 1, "tax-update": 2, "see-prep": 2, "aftr": 6, "individual-credits-deep-dive": 4, "business-depreciation-update": 4, "circular-230-case-studies": 4, "preparer-penalties-enforcement": 4, "trust-estate-income-tax": 4, "multistate-nexus": 4, "fbar-fatca-reporting": 4, "defined-benefit-plans": 4, "ira-rollovers-conversions": 4, "data-security-safeguards": 4};
 const PRICE_CENTS_BY_HOURS = { 1: 900, 2: 1500, 4: 2500, 6: 3500 };
 
+// A calendar-year membership was just paid in full. Create the subscription that charges the
+// full annual price on January 1 and every January 1 after that. Until then Stripe bills $0.
+// Throws on failure so Stripe resends the event; every step is safe to repeat.
+async function activateMembership(session) {
+  const { plan, account_email: email } = session.metadata;
+  const existing = await findMembership(stripe, email);
+
+  if (existing.subscription && existing.subscription.metadata?.checkout_session !== session.id) {
+    // Paid twice (for example, from two browser tabs). Keep the first membership.
+    await alertAdmin('Duplicate membership payment', `${email} paid ${dollars(session.amount_total)} but already has membership ${existing.subscription.id}. No second membership was created. Please refund payment ${session.payment_intent} in Stripe.`);
+    return;
+  }
+
+  // If the payment lands just after midnight on January 1, the member gets the new year.
+  const year = Math.max(Number(session.metadata.membership_year), easternYear());
+  const renewsAt = renewalTimestamp(year);
+
+  if (!existing.subscription) {
+    const payment = await stripe.paymentIntents.retrieve(session.payment_intent);
+    await stripe.subscriptions.create(
+      {
+        customer: session.customer,
+        items: [{ price: PLAN_TO_PRICE[plan] }],
+        default_payment_method: payment.payment_method,
+        billing_cycle_anchor: renewsAt,
+        proration_behavior: 'none',
+        off_session: true,
+        metadata: { checkout_session: session.id, first_membership_year: String(year), terms_version: session.metadata.terms_version, consented_at: session.metadata.consented_at },
+      },
+      { idempotencyKey: `membership-${session.id}` }
+    );
+  }
+  if (!(await setPlanForEmail(email, plan))) throw new Error(`Could not save plan for ${email}`);
+
+  const price = dollars(session.amount_total);
+  await sendEmail({
+    to: [email, 'info@cyclecpe.com'],
+    subject: `Your CycleCPE membership is active — ${PLAN_LABELS[plan]}`,
+    html: `<p>Hi there,</p>
+      <p>Thank you for joining CycleCPE. Your <strong>${PLAN_LABELS[plan]}</strong> membership is active.</p>
+      <ul>
+        <li><strong>Paid today:</strong> ${price}</li>
+        <li><strong>Access through:</strong> December 31, ${year}</li>
+        <li><strong>Automatic renewal:</strong> ${price} on January 1, ${year + 1}, and every January 1 after that, until you cancel</li>
+        <li><strong>Refunds:</strong> all sales are final, as stated in our Terms of Service</li>
+      </ul>
+      <p>${HOW_TO_CANCEL}</p>
+      <p>Questions? Reach us anytime at info@cyclecpe.com.</p>`,
+  });
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).end();
 
@@ -193,6 +238,19 @@ export default async function handler(req, res) {
   try {
     if (event.type === 'checkout.session.completed') {
       const session = event.data.object;
+
+      if (session.metadata?.kind === 'membership') {
+        if (session.payment_status !== 'paid') return res.status(200).json({ received: true, skipped: 'not_paid' });
+        try {
+          await activateMembership(session);
+          return res.status(200).json({ received: true });
+        } catch (err) {
+          console.error('Membership activation error:', err);
+          await alertAdmin('Membership activation failed', `${session.metadata.account_email} paid ${dollars(session.amount_total)} but setup failed: ${err.message}. Stripe will retry automatically. Checkout session: ${session.id}`);
+          return res.status(500).json({ error: 'activation_failed' });
+        }
+      }
+
       const email = session.customer_details?.email;
       const lineItems = await stripe.checkout.sessions.listLineItems(session.id);
       const priceId = lineItems.data[0]?.price?.id;
@@ -221,8 +279,7 @@ export default async function handler(req, res) {
 
     if (event.type === 'customer.subscription.updated' || event.type === 'customer.subscription.created') {
       const subscription = event.data.object;
-      const priceId = subscription.items.data[0]?.price?.id;
-      const plan = PRICE_TO_PLAN[priceId];
+      const plan = accessPlan(subscription);
       if (plan) {
         const customer = await stripe.customers.retrieve(subscription.customer);
         await setPlanForEmail(customer.email, plan);
@@ -237,7 +294,8 @@ export default async function handler(req, res) {
 
     // A charge failed to renew — flag it so it's visible in Supabase, and alert
     // info@cyclecpe.com directly rather than leaving this to be discovered later.
-    if (event.type === 'invoice.payment_failed') {
+    // A declined upgrade is not a failed renewal: the member keeps their current plan.
+    if (event.type === 'invoice.payment_failed' && event.data.object.metadata?.kind !== 'plan_upgrade') {
       const invoice = event.data.object;
       const customer = await stripe.customers.retrieve(invoice.customer);
       await supabase.from('practitioner_plans').upsert({
@@ -264,17 +322,32 @@ export default async function handler(req, res) {
       }
     }
 
-    // A charge was refunded — revert plan access to FREE and alert the team, since a
-    // refund isn't automatically reflected by any other subscription event.
+    // A charge was refunded. A full refund of a membership ends it, including the January 1
+    // renewal. Any other refund (a course, an upgrade difference, a partial or duplicate
+    // payment) leaves the member's plan alone.
     if (event.type === 'charge.refunded') {
       const charge = event.data.object;
-      const customerId = charge.customer;
-      if (customerId) {
-        const customer = await stripe.customers.retrieve(customerId);
-        await setPlanForEmail(customer.email, 'FREE');
+      if (charge.customer) {
+        const customer = await stripe.customers.retrieve(charge.customer);
+        const isMembership = charge.metadata?.kind === 'membership' || (charge.description || '').startsWith('Subscription');
+        let outcome = 'Their plan was not changed.';
+        if (isMembership && charge.refunded && customer.email) {
+          const { subscription } = await findMembership(stripe, customer.email);
+          const paidWith = subscription?.metadata?.checkout_session;
+          let isThisMembership = !!subscription;
+          if (paidWith && charge.metadata?.kind === 'membership') {
+            const session = await stripe.checkout.sessions.retrieve(paidWith);
+            isThisMembership = session.payment_intent === charge.payment_intent;
+          }
+          if (isThisMembership) {
+            await stripe.subscriptions.cancel(subscription.id);
+            await setPlanForEmail(customer.email, 'FREE');
+            outcome = 'Their membership was canceled and their plan is now FREE.';
+          }
+        }
         await sendAdminAlertEmail(
           'Refund Issued',
-          `A refund of $${(charge.amount_refunded / 100).toFixed(2)} was issued for ${customer.email}. Their plan has been automatically reverted to FREE.`
+          `A refund of $${(charge.amount_refunded / 100).toFixed(2)} was issued for ${customer.email}. ${outcome}`
         );
       }
     }

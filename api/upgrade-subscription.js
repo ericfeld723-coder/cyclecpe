@@ -1,25 +1,22 @@
 import Stripe from 'stripe';
 import { getAuthedEmail, rateLimit, clientIp, ADMIN_EMAIL } from './_auth.js';
+import {
+  PLAN_TO_PRICE, PRICE_TO_PLAN, PLAN_LABELS, PLAN_RANK, dollars, longDate, periodEnd, lastAccessDate, accessPlan,
+  findMembership, sendEmail, alertAdmin, HOW_TO_CANCEL,
+} from './_membership.js';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
-// Same price IDs already used in the webhook — kept in sync with your 3 paid plans.
-// Live-mode and test-mode price IDs are different. The right set is chosen automatically
-// from the Stripe secret key in use (sk_live_... = live, sk_test_... = test).
-const IS_LIVE = (process.env.STRIPE_SECRET_KEY || '').startsWith('sk_live');
-const PLAN_TO_PRICE = IS_LIVE
-  ? {
-      PLUS: 'price_1UQ4iyHLYDiifWD0nUD0UD0b', // $99/yr (live)
-      COMPLETE: 'price_1UQ4isHLYDiifWD0gECGf3UV', // $129/yr (live)
-    }
-  : {
-      ESSENTIALS: 'price_1UG2LzHLYDiifWD02VO6IRh5',
-      PLUS: 'price_1UPkG8HLYDiifWD0pUkgcorp', // $99/yr (test)
-      COMPLETE: 'price_1UPkKXHLYDiifWD01rgtclTB', // $129/yr (test)
-    };
-
+// Plan-change rules. The January 1 renewal date never moves and nothing is prorated:
+//   Upgrade   -> charge the full price difference now, switch right away.
+//   Downgrade -> keep the current plan through December 31; renew at the lower price. No credit.
+//   Free      -> stop the renewal; access continues through December 31; no refund.
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const ALLOWED_ORIGINS = ['https://cyclecpe.com', 'https://www.cyclecpe.com', 'https://cyclecpe.vercel.app'];
+  if (req.headers.origin && ALLOWED_ORIGINS.includes(req.headers.origin)) {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(200).end();
@@ -32,102 +29,164 @@ export default async function handler(req, res) {
     return res.status(429).json({ error: 'Too many plan changes. Please try again later.' });
   }
 
-  const { email, newPlan } = req.body || {};
-  if (email && authedEmail !== String(email).toLowerCase() && authedEmail !== ADMIN_EMAIL) {
+  const { newPlan, requestId } = req.body || {};
+  const email = String(req.body?.email || '').toLowerCase();
+  if (email && authedEmail !== email && authedEmail !== ADMIN_EMAIL) {
     return res.status(403).json({ error: 'You can only change your own plan.' });
   }
-  if (!email || !newPlan || (newPlan !== 'FREE' && !PLAN_TO_PRICE[newPlan])) {
+  if (!email || !newPlan || (newPlan !== 'FREE' && !Object.hasOwn(PLAN_TO_PRICE, String(newPlan)))) {
     return res.status(400).json({ error: 'A valid email and newPlan (FREE, PLUS, or COMPLETE) are required.' });
   }
+  // One ID per confirmed change, so a double-click can never charge twice.
+  const changeId = /^[\w-]{8,64}$/.test(String(requestId || '')) ? requestId : `srv-${Date.now()}`;
 
   try {
-    // Find the Stripe customer by email
-    const customers = await stripe.customers.list({ email: email.toLowerCase(), limit: 1 });
-    if (!customers.data.length) {
-      return res.status(404).json({ error: 'No Stripe customer found for that email. They may not have an active subscription yet.' });
+    const { customer, subscription } = await findMembership(stripe, email);
+    if (!subscription) {
+      return res.status(404).json({ error: 'No active membership found for this account. Please purchase a plan first.' });
     }
-    const customer = customers.data[0];
-
-    // Find their active subscription
-    const subscriptions = await stripe.subscriptions.list({ customer: customer.id, status: 'active', limit: 1 });
-    if (!subscriptions.data.length) {
-      return res.status(404).json({ error: 'No active subscription found for this customer. Use the regular pricing table to subscribe first.' });
+    if (['past_due', 'unpaid'].includes(subscription.status) && newPlan !== 'FREE') {
+      return res.status(409).json({ error: 'Your membership has an unpaid renewal. Please update your card in the Stripe billing portal first.' });
     }
-    const subscription = subscriptions.data[0];
-    const currentItem = subscription.items.data[0];
 
-    // Switching to FREE = cancel the paid subscription at the end of the period they
-    // already paid for. The webhook's customer.subscription.deleted event then sets the
-    // plan to FREE in Supabase when that date arrives.
+    const item = subscription.items.data[0];
+    const currentPlan = accessPlan(subscription); // what they can use today
+    const renewalPlan = PRICE_TO_PLAN[item.price.id]; // what they renew as
+    const lastDay = lastAccessDate(subscription);
+    const renewsOn = longDate(periodEnd(subscription));
+    const ending = subscription.cancel_at_period_end;
+
     if (newPlan === 'FREE') {
-      const updatedFree = await stripe.subscriptions.update(subscription.id, { cancel_at_period_end: true });
-      const endDate = new Date(updatedFree.current_period_end * 1000);
-      await sendPlanConfirmationEmail(email, 'FREE', endDate);
+      if (!ending) {
+        await stripe.subscriptions.update(subscription.id, { cancel_at_period_end: true });
+        await sendEmail({
+          to: [email, 'info@cyclecpe.com'],
+          subject: 'Your CycleCPE membership will not renew',
+          html: `<p>Hi there,</p><p>Your ${PLAN_LABELS[currentPlan]} membership is set to end on <strong>${lastDay}</strong>. You keep full access until then, and you will not be charged again. After that your account switches to the Free plan, and your certificates and ledger remain available.</p><p>As stated in our Terms of Service, membership fees are not refunded.</p><p>Changed your mind? Choose your plan again in the Practitioner Tool tab before that date.</p>`,
+        });
+      }
       return res.status(200).json({
-        message: `Your paid plan will end on ${endDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })} and your account will switch to Free. You keep full access until then.`,
-        endsAt: endDate.toISOString(),
+        message: `Your membership will not renew. You keep full access through ${lastDay}, then your account switches to Free. No refund is issued.`,
+        endsAt: new Date(periodEnd(subscription) * 1000).toISOString(),
       });
     }
 
-    const newPriceId = PLAN_TO_PRICE[newPlan];
-
-    if (currentItem.price.id === newPriceId) {
-      return res.status(200).json({ message: 'Already on this plan — no change needed.' });
+    // Choosing the plan they already renew as: nothing to do, or turn renewal back on.
+    if (newPlan === renewalPlan) {
+      if (!ending) {
+        return res.status(200).json({
+          message: currentPlan === renewalPlan
+            ? 'You are already on this plan. No change needed.'
+            : `This change is already scheduled. You keep ${PLAN_LABELS[currentPlan]} through ${lastDay} and renew as ${PLAN_LABELS[renewalPlan]} on ${renewsOn}.`,
+        });
+      }
+      await stripe.subscriptions.update(subscription.id, { cancel_at_period_end: false });
+      return finish({
+        subject: 'Your CycleCPE membership will renew',
+        text: `Automatic renewal is back on. Your membership renews on ${renewsOn} as ${PLAN_LABELS[renewalPlan]} at ${dollars(item.price.unit_amount)} per year.`,
+      });
     }
 
-    // Swap the price: only charge the prorated difference, and reset the billing
-    // anchor to today so the new cycle starts fresh from the upgrade date.
-    const updated = await stripe.subscriptions.update(subscription.id, {
-      items: [{ id: currentItem.id, price: newPriceId }],
-      proration_behavior: 'create_prorations',
-      billing_cycle_anchor: 'now',
-      cancel_at_period_end: false, // also reverses a pending switch-to-Free
+    const newPrice = await stripe.prices.retrieve(PLAN_TO_PRICE[newPlan]);
+
+    // Changing their mind about a scheduled downgrade. They already paid for this plan, so no charge.
+    if (newPlan === currentPlan) {
+      await stripe.subscriptions.update(subscription.id, {
+        items: [{ id: item.id, price: newPrice.id }], proration_behavior: 'none', cancel_at_period_end: false,
+        metadata: { access_plan: '', access_until: '' },
+      });
+      return finish({
+        subject: `Your CycleCPE plan stays ${PLAN_LABELS[newPlan]}`,
+        text: `Your scheduled downgrade is canceled and nothing was charged today. Your ${PLAN_LABELS[newPlan]} membership renews on ${renewsOn} at ${dollars(newPrice.unit_amount)} per year.`,
+      });
+    }
+
+    // Downgrade: Stripe will bill the lower price at renewal. accessPlan() keeps the current plan until then.
+    if (PLAN_RANK[newPlan] < PLAN_RANK[currentPlan]) {
+      if (ending) {
+        return res.status(409).json({ error: `Your membership is already set to end on ${lastDay}, so there is nothing to downgrade. Turn renewal back on first if you want to renew on a lower plan.` });
+      }
+      await stripe.subscriptions.update(subscription.id, {
+        items: [{ id: item.id, price: newPrice.id }], proration_behavior: 'none',
+        metadata: { access_plan: currentPlan, access_until: String(periodEnd(subscription)) },
+      });
+      return finish({
+        subject: `Your CycleCPE plan will change on ${renewsOn}`,
+        text: `You keep ${PLAN_LABELS[currentPlan]} through ${lastDay}. On ${renewsOn} your membership renews as ${PLAN_LABELS[newPlan]} at ${dollars(newPrice.unit_amount)} per year. No refund or credit applies to the current year.`,
+      });
+    }
+
+    // Upgrade: collect the difference first. The plan changes only if the payment succeeds.
+    const difference = Math.max(0, newPrice.unit_amount - item.price.unit_amount);
+    if (difference > 0) {
+      const paid = await chargeDifference({ customer, subscription, amount: difference, currency: newPrice.currency, newPlan, changeId });
+      if (!paid) {
+        return res.status(402).json({ error: 'Your card was declined, so your plan was not changed. Update your card in the Stripe billing portal and try again.' });
+      }
+    }
+    try {
+      await stripe.subscriptions.update(
+        subscription.id,
+        { items: [{ id: item.id, price: newPrice.id }], proration_behavior: 'none', metadata: { access_plan: '', access_until: '' } },
+        { idempotencyKey: `${changeId}-swap` }
+      );
+    } catch (err) {
+      if (!difference) throw err;
+      await alertAdmin('Upgrade needs attention', `${email} paid ${dollars(difference)} to upgrade to ${PLAN_LABELS[newPlan]}, but the plan switch failed: ${err.message}. Please switch subscription ${subscription.id} by hand in Stripe with no proration.`);
+      return res.status(500).json({ error: 'Your payment went through, but we could not finish the switch. Our team has been alerted and will complete it for you. Please do not pay again.' });
+    }
+    return finish({
+      subject: `Your CycleCPE plan is now ${PLAN_LABELS[newPlan]}`,
+      text: `You are now on ${PLAN_LABELS[newPlan]}. We charged ${dollars(difference)}, the difference between the two plans. ${ending
+        ? `Your membership is still set to end on ${lastDay} and will not renew.`
+        : `Your renewal date has not changed: ${renewsOn}, at ${dollars(newPrice.unit_amount)} per year.`}`,
+      renews: !ending,
     });
 
-    await sendPlanConfirmationEmail(email, newPlan);
-
-    return res.status(200).json({
-      message: `Subscription updated to ${newPlan}. The prorated charge will appear on the customer's next invoice, and their billing date has reset to today.`,
-      subscriptionId: updated.id,
-      newPeriodEnd: new Date(updated.current_period_end * 1000).toISOString(),
-    });
+    // Emails the member the same message they see on screen.
+    async function finish({ subject, text, renews = true }) {
+      await sendEmail({
+        to: [email, 'info@cyclecpe.com'],
+        subject,
+        html: `<p>Hi there,</p><p>${text}</p>${renews ? `<p>${HOW_TO_CANCEL}</p>` : ''}`,
+      });
+      return res.status(200).json({ message: text });
+    }
   } catch (err) {
     console.error('upgrade-subscription error:', err);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'We could not change your plan. Please try again, or email info@cyclecpe.com.' });
   }
 }
 
-const PLAN_NAMES = { FREE: 'Free ($0)', ESSENTIALS: 'EA Essentials ($79/year)', PLUS: 'EA Plus ($99/year)', COMPLETE: 'EA Complete ($129/year)' };
-
-async function sendPlanConfirmationEmail(email, plan, endDate) {
-  if (!email || !PLAN_NAMES[plan]) return;
+// Bills one flat amount to the member's saved card.
+async function chargeDifference({ customer, subscription, amount, currency, newPlan, changeId }) {
+  const invoice = await stripe.invoices.create(
+    {
+      customer: customer.id,
+      collection_method: 'charge_automatically',
+      auto_advance: false, // no automatic retries if the card is declined
+      pending_invoice_items_behavior: 'exclude',
+      ...(subscription.default_payment_method ? { default_payment_method: idOf(subscription.default_payment_method) } : {}),
+      metadata: { kind: 'plan_upgrade', subscription: subscription.id, new_plan: newPlan },
+    },
+    { idempotencyKey: `${changeId}-invoice` }
+  );
+  await stripe.invoiceItems.create(
+    { customer: customer.id, invoice: invoice.id, amount, currency, description: `Upgrade to ${PLAN_LABELS[newPlan]} (price difference)` },
+    { idempotencyKey: `${changeId}-item` }
+  );
   try {
-    const html = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #1a1a1a;">
-        <p>Hi there,</p>
-        <p>${plan === 'FREE' && endDate ? `This confirms your CycleCPE paid plan will end on <strong>${endDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}</strong>, after which your account switches to the <strong>Free</strong> plan. You keep full access until then, and your certificates and ledger remain available. You will not be charged again.` : `This confirms your CycleCPE membership is now on the <strong>${PLAN_NAMES[plan]}</strong> plan.`}</p>
-        <p>You can review or change your plan anytime from the Practitioner Tool tab in your CycleCPE account.</p>
-        <p>Questions? Reach us anytime at info@cyclecpe.com.</p>
-        <p>— The CycleCPE Team<br>CycleCPE LLC · 7000 Palmetto Park Rd, Ste 210, Boca Raton, FL 33433</p>
-      </div>`;
-
-    const uniqueRecipients = Array.from(new Set([email.toLowerCase(), 'info@cyclecpe.com']));
-
-    const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${process.env.SENDGRID_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        personalizations: [{ to: uniqueRecipients.map((e) => ({ email: e })) }],
-        from: { email: 'info@cyclecpe.com', name: 'CycleCPE' },
-        subject: `Your CycleCPE Plan Confirmation — ${PLAN_NAMES[plan]}`,
-        content: [{ type: 'text/html', value: html }],
-      }),
-    });
-    if (!res.ok) console.error('sendPlanConfirmationEmail SendGrid error:', await res.text());
+    const finalized = await stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: false });
+    if (finalized.status === 'paid') return true;
+    const result = await stripe.invoices.pay(invoice.id, { off_session: true });
+    if (result.status === 'paid') return true;
   } catch (err) {
-    console.error('sendPlanConfirmationEmail exception:', err);
+    console.error('Upgrade charge failed:', err.message);
   }
+  const latest = await stripe.invoices.retrieve(invoice.id);
+  if (latest.status === 'paid') return true;
+  if (latest.status === 'open') await stripe.invoices.voidInvoice(invoice.id);
+  return false;
 }
+
+const idOf = (ref) => (typeof ref === 'string' ? ref : ref.id);
